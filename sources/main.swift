@@ -86,7 +86,7 @@ func disabledByUser() -> Int {
 
 // DisplayLinkUserAgent 的 PID 列表（一次 pgrep）
 func agentPIDs() -> [pid_t] {
-    let p = Process(); p.launchPath = "/usr/bin/pgrep"; p.arguments = ["-x", "DisplayLinkUserAgent"]
+    let p = Process(); p.launchPath = "/usr/bin/pgrep"; p.arguments = ["-u", String(getuid()), "-x", "DisplayLinkUserAgent"]  // 只认当前用户的进程（快速切换用户时其他会话也有一份）
     let pipe = Pipe(); p.standardOutput = pipe
     try? p.run(); p.waitUntilExit()
     let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
@@ -183,6 +183,11 @@ func restartAgent() {
     while old.contains(where: { kill($0, 0) == 0 }) && Date().timeIntervalSince(t0) < 5 {
         Thread.sleep(forTimeInterval: 0.05)
     }
+    // 5 秒还没退出就放弃：此时再 open 只会激活卡住的旧进程，交给下一次检查重试
+    guard !old.contains(where: { kill($0, 0) == 0 }) else {
+        say("restart: old agent did not exit within 5s, giving up this round")
+        return
+    }
     let gone = String(format: "%.1f", Date().timeIntervalSince(t0))
     let now = agentPIDs().filter { !old.contains($0) }
     if !now.isEmpty {
@@ -196,7 +201,7 @@ func restartAgent() {
 }
 
 // 轮询 1s。唤醒路径：醒来后给第一块屏 3s，仍缺屏立刻重启。慢速路径（拔插等）：缺屏持续 10s 才动手。
-// 冷却 10s；恢复后立刻清零冷却与计数，让"刚恢复又掉"能马上重试，单轮最多连续 3 次
+// 冷却 10s；恢复后立刻清零冷却，让"刚恢复又掉"能马上重试；重启次数在双屏稳定 10s 后才清零，单轮最多连续 3 次
 // 不用 screensDidWakeNotification：命令行进程收不到该通知（2026-10-09 实测）
 // DisplayLink 面板里有屏被关掉（用户关闭，或菜单栏「停止所有共享」触发）时不重启，只记日志
 // 窗口：出异常时冻结布局，恢复且解锁后在第 2/5/10/20/30 秒还原，35 秒后才恢复记录
@@ -213,6 +218,7 @@ var saveAfter = Date()   // 还原后一段时间不记录，避免把错乱布�
 var frozen: Data? = nil  // 出异常时冻结的布局；还原期间每次都先写回 layout.json，防止被错误位置覆盖
 var logNextSave = false  // 还原窗口结束后的第一次记录写入日志，作为"还原后"布局
 var lastSave = Date.distantPast
+var healthySince: Date? = nil  // 重启后双屏恢复的时刻；稳定 10 秒后才清零重启次数
 var scaleSig = ""        // 上次检查缩放时 FlipGo 的编号和尺寸
 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     if restarting { return }
@@ -284,12 +290,17 @@ Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     if off || asleep || !dock { bad = 0; restarts = 0; return }
     if c >= expected - userOff {
         if restarts > 0 {
-            say("recovered externals=\(c) after \(restarts) restart(s)")
-            restarts = 0
-            cooldownUntil = Date.distantPast  // "假恢复"（刚回来又掉）应立刻重试，总量由 restarts<3 兜住
+            if healthySince == nil {
+                healthySince = Date()
+                say("recovered externals=\(c) after \(restarts) restart(s)")
+                cooldownUntil = Date.distantPast  // "假恢复"（刚回来又掉）应立刻重试
+            } else if Date().timeIntervalSince(healthySince!) >= 10 {
+                restarts = 0  // 稳定 10 秒才清零：否则"建-掉-建-掉"每次都清零，3 次上限永远不生效
+            }
         }
-        bad = 0; restarts = 0; return
+        bad = 0; return
     }
+    healthySince = nil
     if userOff > 0 { bad = 0; return }  // 用户禁用的屏不是故障，交给 DisplayLink 面板处理
     bad += 1  // 1s 一次
     guard bad >= 10, Date() > cooldownUntil, restarts < 3 else { return }
