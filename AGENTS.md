@@ -4,7 +4,7 @@
 
 ## 硬约束
 
-- **不要重新编译 `sources/winlayout.swift`。** 辅助功能授权绑定 cdhash，重编译会让 Kent 已授予的权限失效，必须人工重新授权。需要改窗口逻辑时先问 Kent。
+- **不要重新编译 `sources/winlayout.swift`。** 辅助功能授权绑定 cdhash，重编译会让 Kent 已授予的权限失效，必须人工重新授权。需要改窗口逻辑时先问 Kent。（2026-12-03 实测确认会失效。注意：从终端手动跑 `dl-winlayout check` 会按终端的授权判定，返回 `trusted` 不代表守护进程调用时有权限，要看日志里 restore 是否报 `NOT_TRUSTED`。）
 - **改动窗口行为优先落在 `sources/main.swift`**（守护进程，不需要任何权限）。
 - **不要在没读 `docs/parameters.md` 的情况下调参数**：每个值都有实测依据，改前先看代价一栏。
 - 验证必须在真实链路：`pmset displaysleepnow` + `caffeinate -u -d -t` 自动唤醒，或让 Kent 自然熄屏。不接受只在代码层推断就宣称修好。
@@ -21,6 +21,10 @@
 
 - 两块屏同时黑：先查 ControlCenter 日志里有没有 `User clicked module header button to stop all shared streams`，再看 DisplayLink 偏好 `EnabledDisplays` 是否被置 0。这是用户点了「停止所有共享」，不是驱动 bug。
 - 某块屏以 `FlipGo-D (25616#EH0900000)` 身份、1280×1600 反复出现：显示器主控卡在过渡 EDID，只能拔显示器电源复位，重启软件无效。
+
+## 测试注意
+
+- 守护进程改完后，要先重启一次 DisplayLink 让显示器换新编号再测：常驻进程读不到启动后新建的显示器的模式，刚重启守护进程就测会测出假阳性（2026-12-03）。
 
 ## 已知限制（不要当成 bug 去修）
 

@@ -110,6 +110,59 @@ func layoutSummary(_ data: Data?) -> String {
     return "\(arr.count) windows: " + items.joined(separator: " ")
 }
 
+// FlipGo 面板被设成 HiDPI（2560 像素按 1280×800@2x 显示）时切回原生 1x。
+// 长熄屏后 D2 先以 1280×800 兜底模式出现，macOS 按它定了 2x，面板重建好后不会改回（2026-11-23 09:15 实测）。
+// 只认 FlipGo（vendor 19083），其他外接屏的 HiDPI 可能是有意设置。
+// 12-03 起不再限定还原窗口：那次 2x 出现时 35 秒窗口内没有触发，FlipGo 上的 HiDPI 一律视为异常。
+// 找不到原生模式等跳过原因写日志（同一原因只记一次），便于下次定位
+let flipgoVendor: UInt32 = 19083
+var lastScaleSkip = ""
+@discardableResult func fixScaling() -> Bool {
+    var fixed = false
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16); var n: UInt32 = 0
+    CGGetActiveDisplayList(16, &ids, &n)
+    var skip = ""
+    for id in ids.prefix(Int(n)) where CGDisplayVendorNumber(id) == flipgoVendor {
+        guard let cur = CGDisplayCopyDisplayMode(id), cur.width != cur.pixelWidth else { continue }
+        let modes = CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode] ?? []
+        guard let native = modes.first(where: { $0.width == cur.pixelWidth && $0.pixelWidth == cur.pixelWidth && $0.height == cur.pixelHeight }) else {
+            skip += "display \(id) \(cur.width)x\(cur.height)@2x no native mode among \(modes.map { "\($0.width)/\($0.pixelWidth)" }); "
+            continue
+        }
+        var cfg: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&cfg) == .success else { skip += "display \(id) begin config failed; "; continue }
+        CGConfigureDisplayWithDisplayMode(cfg, id, native, nil)
+        let rc = CGCompleteDisplayConfiguration(cfg, .permanently)
+        fixed = true
+        say("scaling: display \(id) was \(cur.width)x\(cur.height)@2x, set \(native.width)x\(native.height)@1x rc=\(rc.rawValue)")
+    }
+    if skip != lastScaleSkip { if !skip.isEmpty { say("scaling skipped: \(skip)") }; lastScaleSkip = skip }
+    return fixed
+}
+
+// 常驻进程读不到守护进程启动后新建的显示器的模式：DisplayLink 重建屏幕后，CGDisplayCopyDisplayMode 返回 nil、
+// 模式列表为空，只有 bounds 会更新；新起的进程读得正常（2026-12-03 11:03 实测）。所以缩放检查放到子进程
+// （本程序带 fix-scaling 参数）里做，守护进程只看 FlipGo 的编号和 bounds，有变化才拉起一次。
+// 退出码 10 表示切过 1x
+if CommandLine.arguments.dropFirst().first == "fix-scaling" { exit(fixScaling() ? 10 : 0) }
+
+func scalingSignature() -> String {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16); var n: UInt32 = 0
+    CGGetActiveDisplayList(16, &ids, &n)
+    return ids.prefix(Int(n)).filter { CGDisplayVendorNumber($0) == flipgoVendor }
+        .map { "\($0):\(Int(CGDisplayBounds($0).width))x\(Int(CGDisplayBounds($0).height))" }.joined(separator: ",")
+}
+// 用 posix_spawn + waitpid：Process.waitUntilExit 会转主 runloop，定时器会重入
+func fixScalingFresh() -> Bool {
+    let path = CommandLine.arguments[0]
+    var pid: pid_t = 0
+    let argv: [UnsafeMutablePointer<CChar>?] = [strdup(path), strdup("fix-scaling"), nil]
+    defer { argv.forEach { free($0) } }
+    guard posix_spawn(&pid, path, nil, nil, argv, environ) == 0 else { say("fix-scaling spawn failed"); return false }
+    var st: Int32 = 0; waitpid(pid, &st, 0)
+    return (st >> 8) & 0xff == 10
+}
+
 // 重启锁：Process.waitUntilExit 会转主 runloop，1s 定时器在等待期间重入。
 // 锁只覆盖"杀进程并等它退出"；防重复重启靠调用前设置的 10s 冷却。
 var restarting = false
@@ -160,6 +213,7 @@ var saveAfter = Date()   // 还原后一段时间不记录，避免把错乱布�
 var frozen: Data? = nil  // 出异常时冻结的布局；还原期间每次都先写回 layout.json，防止被错误位置覆盖
 var logNextSave = false  // 还原窗口结束后的第一次记录写入日志，作为"还原后"布局
 var lastSave = Date.distantPast
+var scaleSig = ""        // 上次检查缩放时 FlipGo 的编号和尺寸
 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     if restarting { return }
     let off = FileManager.default.fileExists(atPath: disabledFlag)
@@ -193,6 +247,17 @@ Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             say("froze layout: \(layoutSummary(frozen))")
         }
     }
+    // FlipGo 编号或尺寸变化时检查缩放（子进程里做，见 fixScalingFresh）。切过 1x 说明这块屏刚以 2x 存在过，macOS 已把放不下的窗口挤到别的屏
+    // （2026-12-03 实测），按缺屏处理：冻结此前的布局并走一遍还原
+    var scaled = false
+    if healthy { let sig = scalingSignature(); if sig != scaleSig { scaleSig = sig; scaled = fixScalingFresh() } }
+    if scaled && !needRestore {
+        needRestore = true
+        if Date() > saveAfter || frozen == nil {
+            frozen = FileManager.default.contents(atPath: layoutPath)
+            say("froze layout (scaling): \(layoutSummary(frozen))")
+        }
+    }
     if healthy && !locked && needRestore {
         // 熄屏时 DisplayLink 会销毁两块虚拟屏，macOS 把窗口挪走；屏幕回来且解锁后按冻结的布局还原。
         // Electron 应用（Codex、Paseo）的窗口可能晚几秒才回到窗口列表，所以多轮还原（2026-10-26 实测漏挪）
@@ -200,6 +265,8 @@ Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
         say("healthy & unlocked, restoring window layout")
         saveAfter = Date().addingTimeInterval(35)
         logNextSave = true
+        // 新一次恢复：清空"已摆过的窗口"记录，之后每个窗口只摆一次，用户再拖不会被拽回
+        try? FileManager.default.removeItem(atPath: layoutPath + ".done")
         for delay in [2.0, 5, 10, 20, 30] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 if let f = frozen { try? f.write(to: URL(fileURLWithPath: layoutPath)) }

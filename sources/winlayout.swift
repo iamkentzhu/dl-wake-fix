@@ -4,6 +4,16 @@ import AppKit
 import ApplicationServices
 
 let store = NSHomeDirectory() + "/Library/Scripts/dl-wake-fix/layout.json"
+// 本次恢复中已处理过的窗口（pid:窗口号），每次恢复开始时由守护进程删除。
+// 一个窗口每次恢复只摆一次：之后用户手动拖动不再被拽回（2026-12-03 发现多轮还原和用户抢窗口）
+let doneStore = store + ".done"
+
+@_silgen_name("_AXUIElementGetWindow") func _AXUIElementGetWindow(_ e: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+func windowKey(_ e: AXUIElement) -> String? {
+    var pid: pid_t = 0, wid: CGWindowID = 0
+    guard AXUIElementGetPid(e, &pid) == .success, _AXUIElementGetWindow(e, &wid) == .success, wid != 0 else { return nil }
+    return "\(pid):\(wid)"
+}
 
 struct Win: Codable { var bundle: String; var title: String; var x, y, w, h: Double }
 
@@ -70,10 +80,14 @@ func restore() {
         let u = unmatched.filter { $0.bundle == c.bundle }
         if s.count == 1 && u.count == 1 { pending.append((c.el, c.f, saved.remove(at: s[0]))) }
     }
-    var moved = 0
+    var done = Set((try? String(contentsOfFile: doneStore, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? [])
+    var moved = 0, skipped = 0
     for (el, f, w) in pending {
+        let key = windowKey(el)
+        if let k = key, done.contains(k) { skipped += 1; continue }
         let target = CGRect(x: w.x, y: w.y, width: w.w, height: w.h)
-        guard onAnyScreen(target) else { continue }
+        guard onAnyScreen(target) else { continue }  // 目标屏还没回来：不记 done，留给后续轮次
+        if let k = key { done.insert(k) }
         if abs(f.minX - target.minX) < 4 && abs(f.minY - target.minY) < 4 && abs(f.width - target.width) < 4 && abs(f.height - target.height) < 4 { continue }
         var p = target.origin, s = target.size
         let pv = AXValueCreate(.cgPoint, &p)!, sv = AXValueCreate(.cgSize, &s)!
@@ -84,7 +98,8 @@ func restore() {
         moved += 1
         print("moved \(w.bundle) \"\(w.title.prefix(40))\" -> \(Int(w.x)),\(Int(w.y))")
     }
-    print("restored \(moved)/\(pending.count) matched, \(cur.count) current")
+    try? done.sorted().joined(separator: "\n").write(toFile: doneStore, atomically: true, encoding: .utf8)
+    print("restored \(moved)/\(pending.count) matched, \(skipped) already handled, \(cur.count) current")
 }
 
 guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) else {
