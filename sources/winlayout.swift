@@ -82,21 +82,39 @@ func restore() {
     }
     var done = Set((try? String(contentsOfFile: doneStore, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? [])
     var moved = 0, skipped = 0
+    var toFix: [(AXUIElement, CGRect, Win, String?)] = []
+    func close(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) < 4 && abs(a.minY - b.minY) < 4 && abs(a.width - b.width) < 4 && abs(a.height - b.height) < 4
+    }
     for (el, f, w) in pending {
         let key = windowKey(el)
         if let k = key, done.contains(k) { skipped += 1; continue }
         let target = CGRect(x: w.x, y: w.y, width: w.w, height: w.h)
         guard onAnyScreen(target) else { continue }  // 目标屏还没回来：不记 done，留给后续轮次
-        if let k = key { done.insert(k) }
-        if abs(f.minX - target.minX) < 4 && abs(f.minY - target.minY) < 4 && abs(f.width - target.width) < 4 && abs(f.height - target.height) < 4 { continue }
+        if close(f, target) { if let k = key { done.insert(k) }; continue }
         var p = target.origin, s = target.size
         let pv = AXValueCreate(.cgPoint, &p)!, sv = AXValueCreate(.cgSize, &s)!
-        // 先挪位置再改尺寸再挪一次：跨屏时尺寸受目标屏约束
+        // 先挪位置再改尺寸再挪一次：把窗口送到目标屏
         AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, pv)
         AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, sv)
         AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, pv)
+        toFix.append((el, target, w, key))
         moved += 1
         print("moved \(w.bundle) \"\(w.title.prefix(40))\" -> \(Int(w.x)),\(Int(w.y))")
+    }
+    // 跨屏时尺寸受来源屏限制（内建屏只有 1112 高），上面那次设尺寸不生效；窗口落到目标屏后
+    // 等 0.5 秒单独设尺寸，再等 0.3 秒补位置（App 会自己挪一下）。2026-12-03 16:30 实测三次到位，
+    // 其他顺序都不稳定。读回不对的窗口不记 done，留给后续轮次重试，避免缩小状态被存成新基准
+    if !toFix.isEmpty {
+        Thread.sleep(forTimeInterval: 0.5)
+        for (el, t, _, _) in toFix { var s = t.size; AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &s)!) }
+        Thread.sleep(forTimeInterval: 0.3)
+        for (el, t, _, _) in toFix { var p = t.origin; AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!) }
+        Thread.sleep(forTimeInterval: 0.3)
+        for (el, t, w, key) in toFix {
+            if let f = frame(el), close(f, t) { if let k = key { done.insert(k) } }
+            else { print("not settled \(w.bundle) \"\(w.title.prefix(40))\" now \(frame(el).map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? "?"), will retry") }
+        }
     }
     try? done.sorted().joined(separator: "\n").write(toFile: doneStore, atomically: true, encoding: .utf8)
     print("restored \(moved)/\(pending.count) matched, \(skipped) already handled, \(cur.count) current")
