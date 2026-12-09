@@ -42,7 +42,9 @@ APP="$BUILD/DisplayRecovery.app"
 /usr/bin/xcrun swiftc -O -warnings-as-errors "$SRC/sources/main.swift" -o "$APP/Contents/MacOS/dl-wake-fix"
 
 /usr/bin/install -m 644 "$SRC/launchd/EventLayoutLaunchAgent.plist" "$BUILD/agent.plist"
-/usr/bin/plutil -replace ProgramArguments.0 -string "$RECOVERY/Contents/MacOS/dl-wake-fix" "$BUILD/agent.plist"
+# plutil -replace on an array index inserts instead of replacing on macOS 14,
+# which leaves the template placeholder in the argument list; set it explicitly.
+/usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $RECOVERY/Contents/MacOS/dl-wake-fix" "$BUILD/agent.plist"
 if $FULLSCREEN; then
   /usr/libexec/PlistBuddy -c 'Add :ProgramArguments:2 string --restore-full-screen' "$BUILD/agent.plist"
 fi
