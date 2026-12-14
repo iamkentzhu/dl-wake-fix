@@ -12,7 +12,7 @@
 
 ## 环境事实
 
-- 目标机器：Kent 的 MacBook Air（M5，2026-12 起为 macOS 27.2，DisplayLink Manager 17.1.56），FlipGo 双屏走 DisplayLink（Hybrid Dock，USB `17e9:6000`，DL-6xxx 系），是唯一使用场景。
+- 目标机器：Kent 的 MacBook Air（M5，2026-12 起为 macOS 27.2，DisplayLink Manager 18.0.13（12-14 升级，亮屏后约 15 秒自己恢复双屏）），FlipGo 双屏走 DisplayLink（Hybrid Dock，USB `17e9:6000`，DL-6xxx 系），是唯一使用场景。
 - 守护进程由 launchd 常驻，日志 `~/Library/Logs/dl-wake-fix.log`，只在状态变化时写行。
 - 暂停开关：`touch ~/Library/Scripts/dl-wake-fix/disabled`。只挡住重启 DisplayLink，缩放修正和窗口还原照常运行；要评估 DisplayLink 新版本的原生表现，用 `launchctl bootout gui/$(id -u)/com.kent.dl-wake-fix` 整个停掉，测完 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kent.dl-wake-fix.plist` 恢复。
 - `dl-winlayout` 的 `save` / `restore` / `check` 可以手动调用做验证，不会改授权。

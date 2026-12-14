@@ -220,6 +220,8 @@ var logNextSave = false  // 还原窗口结束后的第一次记录写入日志�
 var lastSave = Date.distantPast
 var healthySince: Date? = nil  // 重启后双屏恢复的时刻；稳定 10 秒后才清零重启次数
 var scaleSig = ""        // 上次检查缩放时 FlipGo 的编号和尺寸
+let wakeGrace = 20.0      // 亮屏后给 DisplayLink 自己恢复的时间（18.0.13 实测 ≤15 秒，留 5 秒余量）
+var wakeGraceUntil = Date.distantPast
 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     if restarting { return }
     let off = FileManager.default.fileExists(atPath: disabledFlag)
@@ -228,11 +230,12 @@ Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     let userOff = disabledByUser()
     let state = "asleep=\(asleep) dock=\(dock) externals=\(c) locked=\(locked)" + (userOff > 0 ? " userOff=\(userOff)" : "") + (off ? " (disabled)" : "")
     if state != lastState { say(state); lastState = state }
-    // 熄屏是唯一的触发源：醒来后 DisplayLink 不会自己补建 D1。给第一块屏 3s 出现，
-    // 若仍缺屏就立刻重启，不必等连续 N 次轮询
+    // 熄屏是唯一的触发源。17.x 醒来后不会自己补建 D1；18.0.13 会自己恢复，但要 8～15 秒（2026-12-14 实测 3 轮），
+    // 所以先等 wakeGrace 秒让 DisplayLink 自己来，仍缺屏再重启；等待期间慢速路径也不出手，免得打断它
     if wasAsleep && !asleep {
         wasAsleep = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+        wakeGraceUntil = Date().addingTimeInterval(wakeGrace)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wakeGrace) {
             if !off, dockAtSleep, !restarting, dockPresent(), externalCount() < expected, disabledByUser() == 0,
                Date() > cooldownUntil, restarts < 3, !FileManager.default.fileExists(atPath: disabledFlag) {
                 restarts += 1; bad = 0
@@ -303,7 +306,7 @@ Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     healthySince = nil
     if userOff > 0 { bad = 0; return }  // 用户禁用的屏不是故障，交给 DisplayLink 面板处理
     bad += 1  // 1s 一次
-    guard bad >= 10, Date() > cooldownUntil, restarts < 3 else { return }
+    guard bad >= 10, Date() > cooldownUntil, Date() > wakeGraceUntil, restarts < 3 else { return }
     restarts += 1
     say("externals=\(c) < \(expected), restarting DisplayLinkUserAgent (#\(restarts))")
     cooldownUntil = Date().addingTimeInterval(10)
