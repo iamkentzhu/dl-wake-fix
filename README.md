@@ -68,7 +68,7 @@ A launchd daemon polling once per second, restarting the DisplayLink agent when 
 一个 launchd 守护进程，每秒轮询一次；当屏幕醒着、扩展坞在线、外接屏少于 2 块时重启 DisplayLink 进程。
 
 1. **Wake path (fast).** When `CGDisplayIsAsleep` flips to false, wait 20 s (was 3 s; DisplayLink 18.0.13 recovers on its own within ~15 s). If the second is still missing, `killall DisplayLinkUserAgent` + `open -g -a "DisplayLink Manager"` forces a full rebuild. Measured **6 s from wake to both screens up**.
-   **唤醒路径（快）**：`CGDisplayIsAsleep` 由 true 变 false 后等 20 秒（原为 3 秒；DisplayLink 18.0.13 约 15 秒内能自己恢复），若第二块屏仍未出现，执行 `killall DisplayLinkUserAgent` + `open -g -a "DisplayLink Manager"` 强制全量重建。实测**亮屏到两屏齐 6 秒**。
+   **唤醒路径（快）**：`CGDisplayIsAsleep` 由 true 变 false 后等 3 秒，若第二块屏仍未出现，执行 `killall DisplayLinkUserAgent` + `open -g -a "DisplayLink Manager"` 强制全量重建。实测**亮屏到两屏齐 6 秒**。
 2. **Slow path.** Scenarios without a sleep transition (replugging) use a 10 s window, so it doesn't fight panels appearing one after another.
    **慢速路径**：不经过熄屏的场景（拔插数据线）用 10 秒窗口兜底，避免和陆续出现的屏幕互相打架。
 3. **Window layout restore.** Because DisplayLink destroys both virtual displays, macOS evicts every window that was on them. A helper records window positions while healthy and puts them back once both displays are up and the session is unlocked. The layout is frozen the moment a display goes missing, and restore runs at 2, 5, 10, 20 and 30 s after recovery: Electron apps (Codex, Paseo) can take several seconds to re-register their windows, and a single early pass would miss them — after which the wrong position would be recorded as the new baseline.

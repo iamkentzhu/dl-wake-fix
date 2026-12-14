@@ -220,7 +220,7 @@ var logNextSave = false  // 还原窗口结束后的第一次记录写入日志�
 var lastSave = Date.distantPast
 var healthySince: Date? = nil  // 重启后双屏恢复的时刻；稳定 10 秒后才清零重启次数
 var scaleSig = ""        // 上次检查缩放时 FlipGo 的编号和尺寸
-let wakeGrace = 20.0      // 亮屏后给 DisplayLink 自己恢复的时间（18.0.13 实测 ≤15 秒，留 5 秒余量）
+let wakeGrace = 3.0       // 亮屏后给 DisplayLink 自己恢复的时间。18.0.13 自恢复要 13 秒且中间 1→0→2 两次重建，比直接重启慢，故改回 3 秒（2026-12-14 实测）
 var wakeGraceUntil = Date.distantPast
 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     if restarting { return }
