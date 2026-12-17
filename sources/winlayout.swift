@@ -62,6 +62,18 @@ func onAnyScreen(_ r: CGRect) -> Bool {
     return ids.prefix(Int(n)).contains { CGDisplayBounds($0).contains(c) }
 }
 
+// 把目标收敛到所在屏的物理范围：先保尺寸平移到屏内，窗口比屏还大才压缩。
+// 目标本身超出屏幕时 AX 设不进去，读回永远对不上，会每轮重试并和用户抢窗口
+// （2026-12-16：Gemini 的基准记成 3069,-58 1274x1570，右下都超出 D2，连续 5 轮 not settled）
+func clampToScreen(_ r: CGRect) -> CGRect {
+    let p = CGPoint(x: r.midX, y: r.minY + 10)
+    guard let f = NSScreen.screens.first(where: { $0.frame.contains(p) })?.frame else { return r }
+    let w = min(r.width, f.width), h = min(r.height, f.height)
+    return CGRect(x: min(max(r.minX, f.minX), f.maxX - w),
+                  y: min(max(r.minY, f.minY), f.maxY - h),
+                  width: w, height: h)
+}
+
 func restore() {
     guard let data = FileManager.default.contents(atPath: store),
           var saved = try? JSONDecoder().decode([Win].self, from: data) else { print("no layout"); return }
@@ -82,23 +94,26 @@ func restore() {
     }
     var done = Set((try? String(contentsOfFile: doneStore, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? [])
     var moved = 0, skipped = 0
-    var toFix: [(AXUIElement, CGRect, Win, String?)] = []
+    var toFix: [(AXUIElement, CGRect, CGRect, Win, String?)] = []
     func close(_ a: CGRect, _ b: CGRect) -> Bool {
         abs(a.minX - b.minX) < 4 && abs(a.minY - b.minY) < 4 && abs(a.width - b.width) < 4 && abs(a.height - b.height) < 4
     }
     for (el, f, w) in pending {
         let key = windowKey(el)
         if let k = key, done.contains(k) { skipped += 1; continue }
-        let target = CGRect(x: w.x, y: w.y, width: w.w, height: w.h)
-        guard onAnyScreen(target) else { continue }  // 目标屏还没回来：不记 done，留给后续轮次
-        if close(f, target) { if let k = key { done.insert(k) }; continue }
+        let raw = CGRect(x: w.x, y: w.y, width: w.w, height: w.h)
+        guard onAnyScreen(raw) else { continue }  // 目标屏还没回来：不记 done，留给后续轮次
+        let target = clampToScreen(raw)
+        // 读回与原始基准一致也算到位：系统会拒绝把窗口往更负的 y 移（2026-12-17 实测 -59 都设不进去），
+        // clamp 后的目标达不到，但窗口本身已在记录的位置上，不该每轮再拽一次
+        if close(f, target) || close(f, raw) { if let k = key { done.insert(k) }; continue }
         var p = target.origin, s = target.size
         let pv = AXValueCreate(.cgPoint, &p)!, sv = AXValueCreate(.cgSize, &s)!
         // 先挪位置再改尺寸再挪一次：把窗口送到目标屏
         AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, pv)
         AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, sv)
         AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, pv)
-        toFix.append((el, target, w, key))
+        toFix.append((el, target, raw, w, key))
         moved += 1
         print("moved \(w.bundle) \"\(w.title.prefix(40))\" -> \(Int(w.x)),\(Int(w.y))")
     }
@@ -107,12 +122,12 @@ func restore() {
     // 其他顺序都不稳定。读回不对的窗口不记 done，留给后续轮次重试，避免缩小状态被存成新基准
     if !toFix.isEmpty {
         Thread.sleep(forTimeInterval: 0.5)
-        for (el, t, _, _) in toFix { var s = t.size; AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &s)!) }
+        for (el, t, _, _, _) in toFix { var s = t.size; AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &s)!) }
         Thread.sleep(forTimeInterval: 0.3)
-        for (el, t, _, _) in toFix { var p = t.origin; AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!) }
+        for (el, t, _, _, _) in toFix { var p = t.origin; AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &p)!) }
         Thread.sleep(forTimeInterval: 0.3)
-        for (el, t, w, key) in toFix {
-            if let f = frame(el), close(f, t) { if let k = key { done.insert(k) } }
+        for (el, t, raw, w, key) in toFix {
+            if let f = frame(el), close(f, t) || close(f, raw) { if let k = key { done.insert(k) } }
             else { print("not settled \(w.bundle) \"\(w.title.prefix(40))\" now \(frame(el).map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? "?"), will retry") }
         }
     }

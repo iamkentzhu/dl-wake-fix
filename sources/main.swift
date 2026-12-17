@@ -52,8 +52,20 @@ func winlayout(_ cmd: String) {
     let rc = posix_spawn(&pid, path, &fa, &attr, argv, environ)
     close(fds[1])
     guard rc == 0 else { close(fds[0]); say("winlayout \(cmd) spawn failed rc=\(rc)"); return }
+    // 最多等 5 秒：辅助功能调用卡住会把守护进程一起拖住，缺屏检测跟着停摆（2026-12-16 评审）。
+    // 子进程输出只有几行，管道不会写满，所以先等到退出再读，不会死锁
+    var st: Int32 = 0, exited = false
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline {
+        if waitpid(pid, &st, WNOHANG) == pid { exited = true; break }
+        usleep(50_000)
+    }
+    if !exited {
+        kill(pid, SIGKILL); waitpid(pid, &st, 0); close(fds[0])
+        say("winlayout \(cmd) 超过 5 秒未返回，已终止")
+        return
+    }
     let out = String(data: FileHandle(fileDescriptor: fds[0], closeOnDealloc: true).readDataToEndOfFile(), encoding: .utf8) ?? ""
-    var st: Int32 = 0; waitpid(pid, &st, 0)
     // save 每 15s 一次，日志只记失败；restore 全记
     if cmd == "restore" || st != 0 {
         out.split(separator: "\n").forEach { say("winlayout \(cmd): \($0)") }
@@ -78,9 +90,16 @@ func saveLayout() {
 // DisplayLink 里被用户（或"停止所有共享"）禁用的屏数。这类缺屏重启救不回来，反复重启只会添乱
 // 直接读 plist 文件而非 UserDefaults：DisplayLink 是沙盒应用，偏好在它的容器里
 let dlPrefs = NSHomeDirectory() + "/Library/Containers/com.displaylink.DisplayLinkUserAgent/Data/Library/Preferences/com.displaylink.DisplayLinkUserAgent.plist"
+// 读不到（未授完全磁盘访问权限、DisplayLink 改了结构）与"用户没关屏"原来都返回 0，保护会静默失效。
+// 单独记一个标志，状态行标 prefsErr，启动时记一条警告（2026-12-16 评审）
+var prefsReadFailed = false
 func disabledByUser() -> Int {
     guard let d = NSDictionary(contentsOfFile: dlPrefs),
-          let e = d["EnabledDisplays"] as? [String: Any] else { return 0 }
+          let e = d["EnabledDisplays"] as? [String: Any] else {
+        prefsReadFailed = true
+        return 0
+    }
+    prefsReadFailed = false
     return e.values.filter { ($0 as? Bool) == false || ($0 as? Int) == 0 }.count
 }
 
@@ -159,7 +178,14 @@ func fixScalingFresh() -> Bool {
     let argv: [UnsafeMutablePointer<CChar>?] = [strdup(path), strdup("fix-scaling"), nil]
     defer { argv.forEach { free($0) } }
     guard posix_spawn(&pid, path, nil, nil, argv, environ) == 0 else { say("fix-scaling spawn failed"); return false }
-    var st: Int32 = 0; waitpid(pid, &st, 0)
+    // 同样限 5 秒，卡住就杀掉，别让它拖住每秒的缺屏检测（2026-12-16 评审）
+    var st: Int32 = 0, exited = false
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline {
+        if waitpid(pid, &st, WNOHANG) == pid { exited = true; break }
+        usleep(50_000)
+    }
+    if !exited { kill(pid, SIGKILL); waitpid(pid, &st, 0); say("fix-scaling 超过 5 秒未返回，已终止"); return false }
     return (st >> 8) & 0xff == 10
 }
 
@@ -222,20 +248,25 @@ var healthySince: Date? = nil  // 重启后双屏恢复的时刻；稳定 10 秒
 var scaleSig = ""        // 上次检查缩放时 FlipGo 的编号和尺寸
 let wakeGrace = 3.0       // 亮屏后给 DisplayLink 自己恢复的时间。18.0.13 自恢复要 13 秒且中间 1→0→2 两次重建，比直接重启慢，故改回 3 秒（2026-12-14 实测）
 var wakeGraceUntil = Date.distantPast
+// 每进入一次熄屏就递增。延迟任务（唤醒重启、多轮还原）执行前核对，期间又熄屏就作废，
+// 免得旧任务参与新一轮恢复、在已经熄屏的情况下重启或挪窗口（2026-12-16 评审）
+var epoch = 0
 Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     if restarting { return }
     let off = FileManager.default.fileExists(atPath: disabledFlag)
     let asleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0, dock = dockPresent(), c = externalCount()
     let locked = screenLocked()
     let userOff = disabledByUser()
-    let state = "asleep=\(asleep) dock=\(dock) externals=\(c) locked=\(locked)" + (userOff > 0 ? " userOff=\(userOff)" : "") + (off ? " (disabled)" : "")
+    let state = "asleep=\(asleep) dock=\(dock) externals=\(c) locked=\(locked)" + (prefsReadFailed ? " prefsErr" : "") + (userOff > 0 ? " userOff=\(userOff)" : "") + (off ? " (disabled)" : "")
     if state != lastState { say(state); lastState = state }
     // 熄屏是唯一的触发源。17.x 醒来后不会自己补建 D1；18.0.13 会自己恢复，但要 8～15 秒（2026-12-14 实测 3 轮），
     // 所以先等 wakeGrace 秒让 DisplayLink 自己来，仍缺屏再重启；等待期间慢速路径也不出手，免得打断它
     if wasAsleep && !asleep {
         wasAsleep = false
         wakeGraceUntil = Date().addingTimeInterval(wakeGrace)
+        let ep = epoch
         DispatchQueue.main.asyncAfter(deadline: .now() + wakeGrace) {
+            guard ep == epoch else { return }  // 等待期间又熄屏：本轮作废，交给下一次唤醒
             if !off, dockAtSleep, !restarting, dockPresent(), externalCount() < expected, disabledByUser() == 0,
                Date() > cooldownUntil, restarts < 3, !FileManager.default.fileExists(atPath: disabledFlag) {
                 restarts += 1; bad = 0
@@ -245,7 +276,7 @@ Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             }
         }
     }
-    if asleep && !wasAsleep { dockAtSleep = dock }
+    if asleep && !wasAsleep { dockAtSleep = dock; epoch += 1 }
     if asleep { wasAsleep = true }
     let healthy = !asleep && dock && c >= expected - userOff
     if !healthy && !needRestore {
@@ -276,8 +307,10 @@ Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
         logNextSave = true
         // 新一次恢复：清空"已摆过的窗口"记录，之后每个窗口只摆一次，用户再拖不会被拽回
         try? FileManager.default.removeItem(atPath: layoutPath + ".done")
+        let restoreEpoch = epoch
         for delay in [2.0, 5, 10, 20, 30] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard restoreEpoch == epoch else { return }  // 期间又熄屏：这一轮还原作废，不用旧布局覆盖
                 if let f = frozen { try? f.write(to: URL(fileURLWithPath: layoutPath)) }
                 winlayout("restore")
             }
@@ -313,5 +346,8 @@ Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     bad = 0
     restartAgent()
 }
+// 启动时先读一次偏好：权限失效要立刻能看见，而不是等到用户关屏时才发现保护没生效
+_ = disabledByUser()
+if prefsReadFailed { say("警告：读不到 DisplayLink 偏好（需要完全磁盘访问权限），用户关屏保护失效") }
 say("started")
 RunLoop.main.run()

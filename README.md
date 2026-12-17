@@ -67,8 +67,8 @@ A launchd daemon polling once per second, restarting the DisplayLink agent when 
 
 一个 launchd 守护进程，每秒轮询一次；当屏幕醒着、扩展坞在线、外接屏少于 2 块时重启 DisplayLink 进程。
 
-1. **Wake path (fast).** When `CGDisplayIsAsleep` flips to false, wait 20 s (was 3 s; DisplayLink 18.0.13 recovers on its own within ~15 s). If the second is still missing, `killall DisplayLinkUserAgent` + `open -g -a "DisplayLink Manager"` forces a full rebuild. Measured **6 s from wake to both screens up**.
-   **唤醒路径（快）**：`CGDisplayIsAsleep` 由 true 变 false 后等 3 秒，若第二块屏仍未出现，执行 `killall DisplayLinkUserAgent` + `open -g -a "DisplayLink Manager"` 强制全量重建。实测**亮屏到两屏齐 6 秒**。
+1. **Wake path (fast).** When `CGDisplayIsAsleep` flips to false, wait 3 s. If the second screen is still missing, send SIGTERM to the user's `DisplayLinkUserAgent` and relaunch via `open -g -a "DisplayLink Manager"`, which forces a full rebuild. Measured **6 s from wake to both screens up**. (DisplayLink 18.0.13 can recover on its own, but it takes ~13 s and rebuilds the displays twice — `1 → 0 → 2` — which is slower and drags every window across screens, so waiting it out is not worth it. See `docs/parameters.md`, 2026-12-14.)
+   **唤醒路径（快）**：`CGDisplayIsAsleep` 由 true 变 false 后等 3 秒，若第二块屏仍未出现，向该用户的 `DisplayLinkUserAgent` 发 SIGTERM 并用 `open -g -a "DisplayLink Manager"` 重新拉起，强制全量重建。实测**亮屏到两屏齐 6 秒**。（18.0.13 能自己恢复，但要约 13 秒、中间整组重建两次 `1→0→2`，更慢且会把窗口全拖一遍，所以不等它。见 `docs/parameters.md` 12-14 一节。）
 2. **Slow path.** Scenarios without a sleep transition (replugging) use a 10 s window, so it doesn't fight panels appearing one after another.
    **慢速路径**：不经过熄屏的场景（拔插数据线）用 10 秒窗口兜底，避免和陆续出现的屏幕互相打架。
 3. **Window layout restore.** Because DisplayLink destroys both virtual displays, macOS evicts every window that was on them. A helper records window positions while healthy and puts them back once both displays are up and the session is unlocked. The layout is frozen the moment a display goes missing, and restore runs at 2, 5, 10, 20 and 30 s after recovery: Electron apps (Codex, Paseo) can take several seconds to re-register their windows, and a single early pass would miss them — after which the wrong position would be recorded as the new baseline.
@@ -107,22 +107,27 @@ If a panel later keeps showing up as **"FlipGo-D"** at 1280×1600 instead of Fli
 ./install.sh
 ```
 
-Then grant **Accessibility** to `~/Library/Scripts/dl-wake-fix/dl-winlayout` in System Settings → Privacy & Security → Accessibility.
+`./install.sh` deploys both binaries and loads the LaunchAgent, then you need to grant **two** permissions in System Settings → Privacy & Security:
 
-然后在「系统设置 → 隐私与安全性 → 辅助功能」中给该程序授权。
+`./install.sh` 会把两个二进制装到 `~/Library/Scripts/dl-wake-fix/` 并加载 LaunchAgent，之后需要在「系统设置 → 隐私与安全性」里授**两个**权限：
 
-Without it, screen recovery still works; only window restoration is skipped.
+| What | Why | If not granted |
+|---|---|---|
+| **Accessibility** → `dl-winlayout` | 驱动被 UI 自动化调用，才能移动窗口 | 屏幕恢复仍正常，仅窗口还原不生效 |
+| **Full Disk Access** → `dl-wake-fix` | 守护进程要读 DisplayLink 容器里的 `EnabledDisplays`，判断是不是你手动关了屏 | 无法识别你的关屏操作，会照常重启 DisplayLink；日志会打「警告：读不到 DisplayLink 偏好」和状态行 `prefsErr` |
 
-未授权时屏幕恢复仍正常，仅窗口还原不生效。
+Both permissions are bound to the binary's cdhash. **Recompiling either source file invalidates the corresponding permission** and requires removing and re-adding the binary in System Settings — a toggle off/on is not enough, the old entry must be deleted.
+
+两个授权都绑定二进制的 cdhash。**重新编译任一源文件都会让对应授权失效**，必须在系统设置里把旧条目**删掉再重新添加**，开关来回拨一下不算数。
 
 Logs / 日志：`~/Library/Logs/dl-wake-fix.log`
 Pause / 暂停：`touch ~/Library/Scripts/dl-wake-fix/disabled`
 
 ## ⚠️ Note for contributors / 修改须知
 
-Accessibility permission is bound to the binary's cdhash. **Recompiling `sources/winlayout.swift` invalidates the granted permission** and requires re-adding the binary in System Settings. Prefer changing `sources/main.swift`, which needs no permissions.
+Editing `sources/main.swift` does not touch window logic, but recompiling it still invalidates the daemon's Full Disk Access permission. Editing `sources/winlayout.swift` invalidates its Accessibility permission. Both need a manual re-grant.
 
-辅助功能授权绑定二进制的 cdhash。**重新编译 `sources/winlayout.swift` 会让已授予的权限失效**，必须在系统设置里重新添加。优先修改 `sources/main.swift`，它不需要任何权限。
+改 `sources/main.swift` 不涉及窗口逻辑，但重编译同样会让守护进程的完全磁盘访问授权失效；改 `sources/winlayout.swift` 会让辅助功能授权失效。两者都需要人工重新授权。
 
 ## Status / 状态
 
